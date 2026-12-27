@@ -197,8 +197,6 @@ def on_webview_key_pressed(self, controller, keyval, keycode, state):
             self.on_font_size_change_shortcut(win, 1)  # Increase by 1 point
             return True
    
-    # Setup zoom scrolling using ctrl+scroll    
-    self.setup_scroll_zoom(win)
     # Let other key events propagate normally
     return False
 ###################### Shortcut Related Methods    
@@ -321,6 +319,9 @@ def setup_scroll_zoom(self, win):
         Gtk.EventControllerScrollFlags.VERTICAL | 
         Gtk.EventControllerScrollFlags.DISCRETE
     )
+    
+    # Before WebKit, which would scroll the page
+    scroll_controller.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
     
     # Connect to the scroll event
     scroll_controller.connect("scroll", lambda ctrl, dx, dy: self.on_scroll(win, ctrl, dx, dy))

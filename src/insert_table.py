@@ -609,12 +609,13 @@ def table_drag_resize_js(self):
         // Check if the table is a floating table
         if (activeTable.classList.contains('floating-table')) {
             // For floating tables, just move it to the mouse position with offset
-            const deltaX = e.clientX - dragStartX;
-            const deltaY = e.clientY - dragStartY;
+            // The pointer moves in window pixels, the table in those of the page
+            const deltaX = (e.clientX - dragStartX) / pageLayout.zoom;
+            const deltaY = (e.clientY - dragStartY) / pageLayout.zoom;
             
             // Get current position from style
-            const currentTop = parseInt(activeTable.style.top) || 0;
-            const currentLeft = parseInt(activeTable.style.left) || 0;
+            const currentTop = parseFloat(activeTable.style.top) || 0;
+            const currentLeft = parseFloat(activeTable.style.left) || 0;
             
             // Update position
             activeTable.style.top = `${currentTop + deltaY}px`;
@@ -686,7 +687,7 @@ def table_drag_resize_js(self):
     function resizeTable(e) {
         if (!isResizing || !activeTable) return;
         
-        const deltaX = e.clientX - dragStartX;
+        const deltaX = (e.clientX - dragStartX) / pageLayout.zoom;
         
         // Only adjust width, not height - this prevents the horizontal line artifact
         activeTable.style.width = (tableStartX + deltaX) + 'px';
@@ -952,8 +953,9 @@ def table_floating_js(self):
         // (in page view the editor spans all pages, so use the middle of the window)
         const pagePos = pageLayout.on ? floatingPosition(tableRect.width, tableRect.height) : null;
         const topPos = pagePos ? pagePos.top
-            : (editorRect.height / 2) - (tableRect.height / 2) + editorScrollTop;
-        const leftPos = pagePos ? pagePos.left : (editorRect.width / 2) - (tableRect.width / 2);
+            : (editorRect.height / 2 - tableRect.height / 2) / pageLayout.zoom + editorScrollTop;
+        const leftPos = pagePos ? pagePos.left
+            : (editorRect.width / 2 - tableRect.width / 2) / pageLayout.zoom;
         
         tableElement.style.top = `${Math.max(topPos, editorScrollTop)}px`;
         tableElement.style.left = `${Math.max(leftPos, 0)}px`;
@@ -1011,7 +1013,7 @@ def table_event_handlers_js(self):
         const editor = document.getElementById('editor');
         if (!editor) return;
         
-        window.undoStack.push(editor.innerHTML);
+        window.undoStack.push({ html: editor.innerHTML, page: pageLayout.setup });
         if (window.undoStack.length > 100) {
             window.undoStack.shift();
         }

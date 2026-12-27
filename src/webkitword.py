@@ -225,7 +225,7 @@ class WebkitWordApp(Adw.Application):
         page_layout_methods = [
             'set_window_page_setup', 'set_view_mode', 'on_page_info',
             'on_insert_page_break', 'page_layout_styles', 'page_layout_js',
-            'send_view_options', 'on_zoom_info', 'set_fit_width', 'set_side_by_side',
+            'send_view_options', 'on_zoom_info', 'on_page_setup_restored', 'set_fit_width', 'set_side_by_side',
         ]
         for method_name in page_layout_methods:
             setattr(self, method_name, getattr(page_layout, method_name).__get__(self, WebkitWordApp))
@@ -993,7 +993,9 @@ popover.menu {
         """JavaScript to save the editor state to the undo stack."""
         return """
         function saveState() {
-            window.undoStack.push(document.getElementById('editor').innerHTML);
+            // The page setup is part of the document, so it can be undone too
+            window.undoStack.push({ html: document.getElementById('editor').innerHTML,
+                                    page: pageLayout.setup });
             if (window.undoStack.length > 100) {
                 window.undoStack.shift();
             }
@@ -1003,6 +1005,11 @@ popover.menu {
     def perform_undo_js(self):
         """JavaScript to perform an undo operation."""
         return """
+        function restoreState(editor, state) {
+            if (state.page && state.page.rule !== pageLayout.setup.rule) restorePageSetup(state.page);
+            if (editor.innerHTML !== state.html) editor.innerHTML = state.html;
+        }
+
         // The text and how many characters are before the cursor
         function textAndCursor(editor) {
             const selection = window.getSelection();
@@ -1050,7 +1057,7 @@ popover.menu {
 
                 window.redoStack.push(window.undoStack.pop());
                 window.isUndoRedo = true;
-                editor.innerHTML = window.undoStack[window.undoStack.length - 1];
+                restoreState(editor, window.undoStack[window.undoStack.length - 1]);
                 window.lastContent = editor.innerHTML;
                 window.isUndoRedo = false;
 
@@ -1077,7 +1084,7 @@ popover.menu {
                 const state = window.redoStack.pop();
                 window.undoStack.push(state);
                 window.isUndoRedo = true;
-                editor.innerHTML = state;
+                restoreState(editor, state);
                 window.lastContent = editor.innerHTML;
                 window.isUndoRedo = false;
 
@@ -1137,7 +1144,7 @@ popover.menu {
                 editor.innerHTML = html;
             }
             window.lastContent = editor.innerHTML;
-            window.undoStack = [window.lastContent];
+            window.undoStack = [{ html: window.lastContent, page: pageLayout.setup }];
             window.redoStack = [];
             editor.focus();
             
@@ -3484,6 +3491,7 @@ popover.menu {
         win.key_controller = Gtk.EventControllerKey.new()
         win.key_controller.connect("key-pressed", self.on_webview_key_pressed)
         win.webview.add_controller(win.key_controller)
+        self.setup_scroll_zoom(win)     # Ctrl+scroll wheel
         
         win.webview.load_html(self.get_initial_html(), None)
         content_box.append(self.create_ruler(win))
@@ -3560,6 +3568,11 @@ popover.menu {
             user_content_manager.register_script_message_handler("pageInfo")
             user_content_manager.connect("script-message-received::pageInfo", 
                                         lambda mgr, res: self.on_page_info(win, mgr, res))
+            
+            # Add handler for a page setup that came back with undo or redo
+            user_content_manager.register_script_message_handler("pageSetup")
+            user_content_manager.connect("script-message-received::pageSetup", 
+                                        lambda mgr, res: self.on_page_setup_restored(win, mgr, res))
             
             # Add handler for a zoom that was worked out from the window width
             user_content_manager.register_script_message_handler("zoomInfo")
@@ -5102,8 +5115,8 @@ popover.menu {
                             window.resizeTable = function(e) {{
                                 if (!isResizing || !activeTable) return;
                                 
-                                const deltaX = e.clientX - dragStartX;
-                                const deltaY = e.clientY - dragStartY;
+                                const deltaX = (e.clientX - dragStartX) / pageLayout.zoom;
+                                const deltaY = (e.clientY - dragStartY) / pageLayout.zoom;
                                 
                                 // Adjust both width and height for text boxes
                                 if (activeTable.classList.contains('text-box')) {{
@@ -5598,7 +5611,7 @@ popover.menu {
                     window.resizeTable = function(e) {{
                         if (!isResizing || !activeTable) return;
                         
-                        const deltaX = e.clientX - dragStartX;
+                        const deltaX = (e.clientX - dragStartX) / pageLayout.zoom;
                         
                         if (activeTable.classList.contains('image-table')) {{
                             // Only adjust width for image tables - height will follow with aspect ratio

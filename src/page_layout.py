@@ -159,7 +159,14 @@ def page_setup_js_call(page_setup):
 def set_window_page_setup(self, win, page_setup):
     """Use a page setup for this window's document and lay it out again"""
     win.page_setup = page_setup
-    self.execute_js(win, page_setup_js_call(page_setup))
+    self.execute_js(win, page_setup_js_call(page_setup) + " recordPageSetup();")
+
+
+def on_page_setup_restored(self, win, manager, result):
+    """Undo or redo brought another page setup back"""
+    setup = page_setup_from_html(result.to_string(), win.page_setup)
+    if setup:
+        win.page_setup = setup
 
 
 # ------------------------------------------------------------------ view mode
@@ -407,8 +414,8 @@ def page_layout_styles(self):
                 background: #ffffff !important;
                 color: #000000 !important;
             }
-            body, #sheet, #editor { zoom: 1 !important; }
-            #sheet { transform: none !important; margin: 0 !important; }
+            #sheet, #editor { transform: none !important; }
+            #sheet { margin: 0 !important; }
             #editor {
                 /* The real width in pixels: WebKit then scales the document to exactly
                    fit the paper, so lines and pages break as they do on screen */
@@ -489,10 +496,31 @@ def page_layout_js(self):
             document.head.appendChild(rule);
         }
         rule.textContent = pageRule;
+        p.setup = { metrics: metrics, rule: pageRule };
+        // Not a step of its own, unless recordPageSetup() makes it one
+        const stack = window.undoStack || [];
+        if (stack.length) p.replaced = stack[stack.length - 1].page;
+        if (stack.length) stack[stack.length - 1].page = p.setup;
         p.pages = 0;                    // redraw the paper
         updateZoom();
         layoutAllTabs();
         schedulePagination();
+    }
+
+    // Make the page setup that was just applied an undo step
+    function recordPageSetup() {
+        const p = pageLayout;
+        const stack = window.undoStack;
+        if (!stack.length || !p.replaced || p.replaced.rule === p.setup.rule) return;
+        stack[stack.length - 1].page = p.replaced;
+        saveState();
+        window.redoStack = [];
+        window.webkit.messageHandlers.contentChanged.postMessage('changed');
+    }
+
+    function restorePageSetup(setup) {
+        setPageSetup(setup.metrics, setup.rule);
+        window.webkit.messageHandlers.pageSetup.postMessage(setup.rule);
     }
 
     // Where a page is on the sheet, before zooming
@@ -638,12 +666,17 @@ def page_layout_js(self):
         const sheet = document.getElementById('sheet');
         if (!editor || !sheet) return;
         // CSS zoom measures the text again at each size (and never draws it smaller
-        // than 9px), so lines would break differently. Page view therefore scales the
-        // finished pages, which keeps every line and page break where it is.
+        // than 9px), so lines and tabs would move. Scaling keeps every line and page
+        // break where it is.
         sheet.style.transform = pageLayout.on && factor ? 'scale(' + factor + ')' : '';
         fitScaledSheet();
-        document.body.style.zoom = pageLayout.on ? '' : factor;
-        editor.style.zoom = pageLayout.on ? '' : factor;
+        // Without pages the text gets as wide as fits into the window at this size
+        const scaled = !pageLayout.on && factor;
+        const full = scaled ? 'calc(100%% / ' + factor + ')' : '';
+        editor.style.transform = scaled ? 'scale(' + factor + ')' : '';
+        editor.style.transformOrigin = scaled ? 'top left' : '';
+        editor.style.width = full;
+        editor.style.height = full;
         reportRuler();
     }
 
