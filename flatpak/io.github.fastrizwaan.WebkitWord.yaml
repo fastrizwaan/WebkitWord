@@ -1,7 +1,8 @@
 id: io.github.fastrizwaan.WebkitWord
 sdk: org.gnome.Sdk
 runtime: org.gnome.Platform
-runtime-version: '48'
+runtime-version: '51'
+separate-locales: false
 command: webkitword
 base: org.libreoffice.LibreOffice
 base-version: stable
@@ -35,5 +36,5 @@ modules:
     sources:
       - type: git
         #tag: v0.1
-        commit: 908dbc944451fdd1209c2d2fbf3dd984402ce6e2
+        commit: 6fdcd528666225a4edb44a00697e9498bf41b41a
         url: https://github.com/fastrizwaan/WebkitWord.git
