@@ -5,13 +5,13 @@ import re
 import os
 
 # Hardware Acclerated Rendering (0); Software Rendering (1)
-os.environ['WEBKIT_DISABLE_COMPOSITING_MODE'] = '1'
+os.environ['WEBKIT_DISABLE_COMPOSITING_MODE'] = '0'
 
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
 gi.require_version('WebKit', '6.0')
 
-from gi.repository import Gtk, Adw, Gdk, WebKit, GLib, Gio, Pango, PangoCairo, Gdk
+from gi.repository import Gtk, Adw, Gdk, WebKit, GLib, Gio, Pango, PangoCairo, Gdk, GObject
 
 # Import file operation functions directly
 import file_operations # open, save, save as
@@ -20,6 +20,11 @@ import formatting_operations
 import insert_table
 import show_html
 import keyboard_shortcuts
+import page_layout
+import tab_stops
+import ruler
+import toolbar_layout
+import auto_capitalize
  
 class WebkitWordApp(Adw.Application):
     def __init__(self, **kwargs):
@@ -34,6 +39,20 @@ class WebkitWordApp(Adw.Application):
         
         # Set up default page setup
         self.default_page_setup = self.create_default_page_setup()
+        
+        # Page layout or rich text editing, as chosen last time
+        self.default_view_mode = page_layout.load_view_mode()
+        view_settings = page_layout.load_view_settings()
+        self.show_ruler = view_settings.get("ruler") is not False
+        unit = view_settings.get("unit")
+        self.ruler_unit = unit if unit in ruler.UNITS else ruler.default_unit()
+        self.fit_width = view_settings.get("fit_width") is True
+        self.side_by_side = view_settings.get("side_by_side") is not False
+        self.toolbar_layout = (toolbar_layout.CLASSIC
+                               if view_settings.get("toolbar_layout") == toolbar_layout.CLASSIC
+                               else toolbar_layout.FREQUENT)
+        self.show_all_buttons = view_settings.get("show_all_buttons") is True
+        self.auto_capitalize = view_settings.get("auto_capitalize") is True
     
         # Window properties (migrated from WebkitWordWindow)
         self.modified = False
@@ -70,6 +89,7 @@ class WebkitWordApp(Adw.Application):
             'save_as_pdf', '_save_pdf_step1', '_save_pdf_step2', '_pdf_save_success',
             '_pdf_save_cleanup', '_cleanup_temp_dir', 'set_secondary_text',
             'show_page_setup_dialog', '_generate_pdf_with_settings', '_on_get_html_for_pdf',
+            '_generate_pdf_with_libreoffice',
             '_on_pdf_print_finished', '_on_pdf_print_failed',
             # Callback handlers
             'save_html_callback', 'save_text_callback',
@@ -77,7 +97,7 @@ class WebkitWordApp(Adw.Application):
             
             # Legacy methods for backward compatibility
             '_on_save_response', '_on_save_as_response', '_on_get_html_content',
-            '_on_file_saved',
+            '_on_file_saved', 'save_html_content', 'has_save_target',
             
             # webkit
             '_on_editor_ready_for_mhtml', '_check_mhtml_load_status', 
@@ -201,6 +221,29 @@ class WebkitWordApp(Adw.Application):
             if hasattr(show_html, method_name):
                 setattr(self, method_name, getattr(show_html, method_name).__get__(self, WebkitWordApp))
 
+        # Import methods from page_layout module
+        page_layout_methods = [
+            'set_window_page_setup', 'set_view_mode', 'on_page_info',
+            'on_insert_page_break', 'page_layout_styles', 'page_layout_js',
+            'send_view_options', 'on_zoom_info', 'set_fit_width', 'set_side_by_side',
+        ]
+        for method_name in page_layout_methods:
+            setattr(self, method_name, getattr(page_layout, method_name).__get__(self, WebkitWordApp))
+
+        # Import methods from ruler module
+        ruler_methods = [
+            'create_ruler', 'update_ruler_visibility', 'on_ruler_info',
+            'on_show_ruler_changed', 'set_ruler_unit',
+        ]
+        for method_name in ruler_methods:
+            setattr(self, method_name, getattr(ruler, method_name).__get__(self, WebkitWordApp))
+
+        # Import methods from toolbar_layout and auto_capitalize modules
+        for method_name in ['arrange_toolbars', 'show_file_toolbar', 'set_toolbar_layout',
+                            'set_show_all_buttons']:
+            setattr(self, method_name, getattr(toolbar_layout, method_name).__get__(self, WebkitWordApp))
+        self.set_auto_capitalize = auto_capitalize.set_auto_capitalize.__get__(self, WebkitWordApp)
+
 
 
         
@@ -310,6 +353,13 @@ popover.menu {
     border-bottom-right-radius: 10px; 
 } 
 
+/* Tab type button at the left end of the ruler */
+.ruler-tab-type {
+    min-width: 24px; min-height: 22px; padding: 0; margin: 0 2px; border-radius: 6px;
+    background-color: @window_bg_color;
+}
+.ruler-tab-type:hover { background-color: mix(@window_bg_color, @window_fg_color, 0.1); }
+
 /* Additional recommended fixes for consistent styling */
 .linked menubutton button {
     background: @theme_bg_color; border: 1px solid rgba(127, 127, 127, 0.3); box-shadow: 0 4px 20px rgba(127, 127, 127, 0.18); margin-right: -1px;
@@ -417,7 +467,9 @@ popover.menu {
         file_toolbar_toggle = Gtk.ToggleButton(icon_name="view-more-horizontal-symbolic")
         file_toolbar_toggle.set_tooltip_text("Show/Hide File Toolbar")
         file_toolbar_toggle.set_active(False)  # Hidden by default
-        file_toolbar_toggle.connect("toggled", lambda btn: self.toggle_file_toolbar(win, btn))
+        file_toolbar_toggle.toggle_handler_id = file_toolbar_toggle.connect(
+            "toggled", lambda btn: self.toggle_file_toolbar(win, btn))
+        win.file_toolbar_toggle = file_toolbar_toggle
         file_toolbar_toggle.add_css_class("flat")
         win.headerbar.pack_start(file_toolbar_toggle)
         
@@ -457,6 +509,12 @@ popover.menu {
         
         # View menu section
         view_section = Gio.Menu()
+        view_section.append("Page Layout", "win.view-mode::page")
+        view_section.append("Rich Text (No Pages)", "win.view-mode::richtext")
+        view_section.append("Pages Side by Side When Maximized", "win.side-by-side")
+        view_section.append("Fit to Window Width", "win.fit-width")
+        view_section.append("Ruler", "win.show-ruler")
+        view_section.append("Show All Toolbar Buttons", "win.show-all-buttons")
         view_section.append("Show/Hide File Toolbar", "app.toggle-file-toolbar")
         view_section.append("Show/Hide Format Toolbar", "app.toggle-format-toolbar")
         view_section.append("Show/Hide Statusbar", "app.toggle-statusbar")
@@ -629,18 +687,9 @@ popover.menu {
     def toggle_file_toolbar(self, win, *args):
         """Toggle the visibility of the file toolbar with animation"""
         is_revealed = win.file_toolbar_revealer.get_reveal_child()
-        win.file_toolbar_revealer.set_reveal_child(not is_revealed)
+        self.show_file_toolbar(win, not is_revealed)
         status = "hidden" if is_revealed else "shown"
         win.statusbar.set_text(f"File toolbar {status}")
-        
-        # If the button is provided (from headerbar), update its state
-        if len(args) > 0 and isinstance(args[0], Gtk.ToggleButton):
-            toggle_button = args[0]
-            # Block the handler if we have its ID
-            if hasattr(toggle_button, 'toggle_handler_id'):
-                toggle_button.handler_block(toggle_button.toggle_handler_id)
-                toggle_button.set_active(not is_revealed)
-                toggle_button.handler_unblock(toggle_button.toggle_handler_id)
         win.webview.grab_focus()            
         return True
         
@@ -711,6 +760,8 @@ popover.menu {
                 {self._get_selection_styles()}
                 {self._get_dark_mode_styles()}
                 {self._get_light_mode_styles()}
+                {self.page_layout_styles()}
+                {tab_stops.tab_stops_styles()}
             </style>
             <script>
                 window.initialContent = "{content or '<div><font face="Sans" style="font-size: 12pt;"><br></font></div>'}";
@@ -721,7 +772,7 @@ popover.menu {
     def _get_editor_body(self):
         """Return the body section of the editor HTML"""
         return """
-            <div id="editor" contenteditable="true"></div>
+            <div id="sheet"><div id="pages"></div><div id="editor" contenteditable="true"></div></div>
         """
 
     def _get_base_styles(self):
@@ -931,6 +982,9 @@ popover.menu {
         {self.table_z_index_js()}
         {self.insert_link_js()}
         {self.rtl_toggle_js()}
+        {tab_stops.tab_stops_js()}
+        {auto_capitalize.auto_capitalize_js(self.auto_capitalize)}
+        {self.page_layout_js()}
         {self.init_editor_js()}
         """
 
@@ -949,13 +1003,50 @@ popover.menu {
     def perform_undo_js(self):
         """JavaScript to perform an undo operation."""
         return """
+        // The text and how many characters are before the cursor
+        function textAndCursor(editor) {
+            const selection = window.getSelection();
+            let offset = 0;
+            if (selection.focusNode && editor.contains(selection.focusNode)) {
+                const range = document.createRange();
+                range.selectNodeContents(editor);
+                range.setEnd(selection.focusNode, selection.focusOffset);
+                offset = range.toString().length;
+            }
+            return { text: editor.textContent, offset: offset };
+        }
+
+        // After undo or redo: the cursor goes to the end of the text that changed,
+        // or stays where it was if only the formatting did
+        function placeCursorAtChange(editor, before) {
+            const text = editor.textContent, old = before.text;
+            let offset = before.offset;
+            if (text !== old) {
+                const shorter = Math.min(text.length, old.length);
+                let start = 0, end = 0;
+                while (start < shorter && text[start] === old[start]) start++;
+                while (end < shorter - start &&
+                       text[text.length - 1 - end] === old[old.length - 1 - end]) end++;
+                offset = text.length - end;
+            }
+            const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+            let node = null;
+            while (walker.nextNode()) {
+                node = walker.currentNode;
+                if (offset <= node.length) break;
+                offset -= node.length;
+            }
+            window.getSelection().collapse(node || editor, node ? Math.min(offset, node.length) : 0);
+            const rect = caretRect();
+            if (rect && !pageLayout.side && (rect.top < 0 || rect.bottom > window.innerHeight)) {
+                window.scrollBy(0, rect.top - window.innerHeight / 3);
+            }
+        }
+
         function performUndo() {
             const editor = document.getElementById('editor');
             if (window.undoStack.length > 1) {
-                let selection = window.getSelection();
-                let range = selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
-                let cursorNode = range ? range.startContainer : null;
-                let cursorOffset = range ? range.startOffset : 0;
+                const before = textAndCursor(editor);
 
                 window.redoStack.push(window.undoStack.pop());
                 window.isUndoRedo = true;
@@ -965,14 +1056,7 @@ popover.menu {
 
                 editor.focus();
                 try {
-                    const newRange = document.createRange();
-                    const sel = window.getSelection();
-                    const textNode = findLastTextNode(editor) || editor;
-                    const offset = textNode.nodeType === 3 ? textNode.length : 0;
-                    newRange.setStart(textNode, offset);
-                    newRange.setEnd(textNode, offset);
-                    sel.removeAllRanges();
-                    sel.addRange(newRange);
+                    placeCursorAtChange(editor, before);
                 } catch (e) {
                     console.log("Could not restore cursor position:", e);
                 }
@@ -988,10 +1072,7 @@ popover.menu {
         function performRedo() {
             const editor = document.getElementById('editor');
             if (window.redoStack.length > 0) {
-                let selection = window.getSelection();
-                let range = selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
-                let cursorNode = range ? range.startContainer : null;
-                let cursorOffset = range ? range.startOffset : 0;
+                const before = textAndCursor(editor);
 
                 const state = window.redoStack.pop();
                 window.undoStack.push(state);
@@ -1002,14 +1083,7 @@ popover.menu {
 
                 editor.focus();
                 try {
-                    const newRange = document.createRange();
-                    const sel = window.getSelection();
-                    const textNode = findLastTextNode(editor) || editor;
-                    const offset = textNode.nodeType === 3 ? textNode.length : 0;
-                    newRange.setStart(textNode, offset);
-                    newRange.setEnd(textNode, offset);
-                    sel.removeAllRanges();
-                    sel.addRange(newRange);
+                    placeCursorAtChange(editor, before);
                 } catch (e) {
                     console.log("Could not restore cursor position:", e);
                 }
@@ -1048,6 +1122,13 @@ popover.menu {
         return """
         function setContent(html) {
             const editor = document.getElementById('editor');
+            // Saved MHTML files contain the whole editor page, take the document out of it
+            if (/id=["']?editor\\b/.test(html || '')) {
+                const page = document.createElement('template');
+                page.innerHTML = html;
+                const editors = page.content.querySelectorAll('#editor');
+                if (editors.length) html = editors[editors.length - 1].innerHTML;
+            }
             if (!html || html.trim() === '') {
                 editor.innerHTML = '<div><br></div>';
             } else if (!html.trim().match(/^<(div|p|h[1-6]|ul|ol|table)/i)) {
@@ -1059,6 +1140,15 @@ popover.menu {
             window.undoStack = [window.lastContent];
             window.redoStack = [];
             editor.focus();
+            
+            // Start at the beginning of the text
+            let first = editor;
+            while (first.firstChild && first.firstChild.nodeName !== 'BR') first = first.firstChild;
+            if (first.nodeType === 1 && !first.firstChild) {  // an image or similar
+                window.getSelection().collapse(first.parentNode, 0);
+            } else {
+                window.getSelection().collapse(first, 0);
+            }
         }
         """
 
@@ -1250,7 +1340,8 @@ popover.menu {
                         
                         // Find parent cell (TD or TH)
                         while (node && node !== editor) {
-                            if (node.tagName === 'TD' || node.tagName === 'TH') {
+                            // Ctrl+Tab inserts a tab in a cell
+                            if (!e.ctrlKey && (node.tagName === 'TD' || node.tagName === 'TH')) {
                                 // We're in a table cell
                                 e.preventDefault();
                                 
@@ -1690,7 +1781,7 @@ popover.menu {
         """Handle the response from the save confirmation dialog"""
         if response == "save":
             # Save and then close
-            if win.current_file:
+            if self.has_save_target(win):
                 # We have a file path, save directly
                 win.webview.evaluate_javascript(
                     "document.getElementById('editor').innerHTML;",
@@ -1742,16 +1833,14 @@ popover.menu {
                             win.close()
                     except Exception as e:
                         print(f"Error during save before close: {e}")
-                        # Close anyway in case of error
-                        self.remove_window(win)
-                        win.close()
+                        # Keep the window open, the changes are not saved
+                        self.show_error_dialog(win, f"Could not save the document: {e}")
                 
                 self.save_html_content(win, editor_content, win.current_file, after_save)
         except Exception as e:
             print(f"Error getting HTML content: {e}")
-            # Close anyway in case of error
-            self.remove_window(win)
-            win.close()
+            # Keep the window open, the changes are not saved
+            self.show_error_dialog(win, f"Could not save the document: {e}")
 
     def _on_saved_close_window(self, file, result):
         """After saving, close the window"""
@@ -2199,7 +2288,7 @@ popover.menu {
         """Handle the response from the save confirmation dialog during quit"""
         if response == "save":
             # Save and then close this window
-            if win.current_file:
+            if self.has_save_target(win):
                 # We have a file path, save directly
                 win.webview.evaluate_javascript(
                     "document.getElementById('editor').innerHTML;",
@@ -2273,33 +2362,15 @@ popover.menu {
                             self.quit()
                     except Exception as e:
                         print(f"Error saving during quit: {e}")
-                        # Close anyway and continue
-                        self.remove_window(win)
-                        win.close()
-                        
-                        # Continue with remaining windows
-                        remaining_windows = windows_with_changes[1:]
-                        if remaining_windows:
-                            GLib.idle_add(lambda: self._handle_quit_with_unsaved_changes(remaining_windows))
-                        elif not self.windows:
-                            # If all windows are closed, quit the application
-                            self.quit()
+                        # Stop quitting, the changes are not saved
+                        self.show_error_dialog(win, f"Could not save the document: {e}")
                 
                 # Save with our callback
                 self.save_html_content(win, editor_content, win.current_file, after_save)
         except Exception as e:
             print(f"Error getting HTML content during quit: {e}")
-            # Close anyway and continue
-            self.remove_window(win)
-            win.close()
-            
-            # Continue with remaining windows
-            remaining_windows = windows_with_changes[1:]
-            if remaining_windows:
-                GLib.idle_add(lambda: self._handle_quit_with_unsaved_changes(remaining_windows))
-            elif not self.windows:
-                # If all windows are closed, quit the application
-                self.quit()
+            # Stop quitting, the changes are not saved
+            self.show_error_dialog(win, f"Could not save the document: {e}")
 
     def _on_save_response_during_quit(self, win, dialog, result, windows_with_changes):
         """Handle save dialog response during quit"""
@@ -2384,7 +2455,7 @@ popover.menu {
         file_toolbar_row = Adw.SwitchRow()
         file_toolbar_row.set_title("Show File Toolbar")
         file_toolbar_row.set_active(active_win.file_toolbar_revealer.get_reveal_child())
-        file_toolbar_row.connect("notify::active", lambda row, _: active_win.file_toolbar_revealer.set_reveal_child(row.get_active()))
+        file_toolbar_row.connect("notify::active", lambda row, _: self.show_file_toolbar(active_win, row.get_active()))
         ui_group.add(file_toolbar_row)
 
         # Format Toolbar switch
@@ -2400,6 +2471,44 @@ popover.menu {
         statusbar_row.set_active(active_win.statusbar_revealer.get_reveal_child())
         statusbar_row.connect("notify::active", lambda row, _: active_win.statusbar_revealer.set_reveal_child(row.get_active()))
         ui_group.add(statusbar_row)
+
+        # Toolbar layout group
+        toolbar_group = Adw.PreferencesGroup()
+        toolbar_group.set_title("Toolbar")
+        toolbar_group.set_description("Applies to all windows")
+        page.add(toolbar_group)
+
+        frequent_row = Adw.SwitchRow()
+        frequent_row.set_title("Frequently Used Layout")
+        frequent_row.set_subtitle("Off: classic layout, with a button that shows and hides the file toolbar")
+        frequent_row.set_active(self.toolbar_layout == toolbar_layout.FREQUENT)
+        toolbar_group.add(frequent_row)
+
+        show_all_row = Adw.SwitchRow()
+        show_all_row.set_title("Show All Buttons")
+        show_all_row.set_subtitle("Also the rarely used ones, such as columns and drop cap")
+        show_all_row.set_active(self.show_all_buttons)
+        show_all_row.connect("notify::active", lambda row, _: self.set_show_all_buttons(row.get_active()))
+        frequent_row.bind_property("active", show_all_row, "sensitive", GObject.BindingFlags.SYNC_CREATE)
+        toolbar_group.add(show_all_row)
+
+        def on_layout_changed(row, _):
+            self.set_toolbar_layout(
+                toolbar_layout.FREQUENT if row.get_active() else toolbar_layout.CLASSIC)
+            file_toolbar_row.set_active(active_win.file_toolbar_revealer.get_reveal_child())
+        frequent_row.connect("notify::active", on_layout_changed)
+
+        # Typing group
+        typing_group = Adw.PreferencesGroup()
+        typing_group.set_title("Typing")
+        page.add(typing_group)
+
+        capitalize_row = Adw.SwitchRow()
+        capitalize_row.set_title("Capitalize First Letter of Sentences")
+        capitalize_row.set_subtitle("To keep a small letter, delete the capital and type it again")
+        capitalize_row.set_active(self.auto_capitalize)
+        capitalize_row.connect("notify::active", lambda row, _: self.set_auto_capitalize(row.get_active()))
+        typing_group.add(capitalize_row)
 
         # Auto-save group
         auto_save_group = Adw.PreferencesGroup()
@@ -2481,7 +2590,7 @@ popover.menu {
 
     def auto_save(self, win):
         """Perform auto-save if needed"""
-        if win.modified and win.current_file:
+        if win.modified and self.has_save_target(win):
             win.statusbar.set_text("Auto-saving...")
             win.webview.evaluate_javascript(
                 "document.getElementById('editor').innerHTML;",
@@ -2612,10 +2721,7 @@ popover.menu {
         print_op = WebKit.PrintOperation.new(win.webview)
         
         # Apply page setup (window-specific or default)
-        if hasattr(win, 'page_setup'):
-            print_op.set_page_setup(win.page_setup)
-        else:
-            print_op.set_page_setup(self.default_page_setup)
+        print_op.set_page_setup(win.page_setup)
         
         # Run the print dialog
         print_op.run_dialog(win)
@@ -2626,6 +2732,8 @@ popover.menu {
 #### Zoom statusbar
     def on_zoom_changed_statusbar(self, win, scale):
         """Handle zoom scale change with snapping to common values"""
+        if win.zoom_from_page:
+            return      # only shows what the page has already done
         # Get the current value from the scale
         raw_value = scale.get_value()
         
@@ -3283,6 +3391,9 @@ popover.menu {
         win.auto_save_interval = 60
         win.current_file = None
         win.auto_save_source_id = None
+        win.page_setup = self.default_page_setup.copy()
+        win.view_mode = self.default_view_mode
+        win.zoom_from_page = False
         
         win.set_default_size(1000, 768)
         win.set_title("Untitled - Webkit Word")
@@ -3313,7 +3424,8 @@ popover.menu {
         win.file_toolbar_revealer = Gtk.Revealer()
         win.file_toolbar_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_DOWN)
         win.file_toolbar_revealer.set_transition_duration(250)
-        win.file_toolbar_revealer.set_reveal_child(False)  # Hidden by default
+        # The classic layout hides it behind the headerbar button
+        win.file_toolbar_revealer.set_reveal_child(self.toolbar_layout == toolbar_layout.FREQUENT)
         win.file_toolbar_revealer.set_margin_top(0)
         win.file_toolbar_revealer.set_margin_bottom(0)
         
@@ -3374,6 +3486,7 @@ popover.menu {
         win.webview.add_controller(win.key_controller)
         
         win.webview.load_html(self.get_initial_html(), None)
+        content_box.append(self.create_ruler(win))
         content_box.append(win.webview)
         
         # Find bar with revealer
@@ -3414,6 +3527,14 @@ popover.menu {
         # Add actions
         self.setup_window_actions(win)
         
+        self.arrange_toolbars(win)
+        
+        # Pages are shown side by side while the window is large
+        win.connect("notify::maximized", lambda *args: self.send_view_options(win))
+        win.connect("notify::fullscreened", lambda *args: self.send_view_options(win))
+        win.webview.connect("load-changed", lambda webview, event: self.send_view_options(win)
+                            if event == WebKit.LoadEvent.FINISHED else None)
+        
         win.connect("close-request", self.on_window_close_request)
         
         # Add to windows list
@@ -3434,6 +3555,21 @@ popover.menu {
             user_content_manager.register_script_message_handler("formattingChanged")
             user_content_manager.connect("script-message-received::formattingChanged", 
                                         lambda mgr, res: self.on_formatting_changed(win, mgr, res))
+            
+            # Add handler for the current page number
+            user_content_manager.register_script_message_handler("pageInfo")
+            user_content_manager.connect("script-message-received::pageInfo", 
+                                        lambda mgr, res: self.on_page_info(win, mgr, res))
+            
+            # Add handler for a zoom that was worked out from the window width
+            user_content_manager.register_script_message_handler("zoomInfo")
+            user_content_manager.connect("script-message-received::zoomInfo", 
+                                        lambda mgr, res: self.on_zoom_info(win, mgr, res))
+            
+            # Add handler for the ruler (page position, tab stops of the paragraph)
+            user_content_manager.register_script_message_handler("rulerInfo")
+            user_content_manager.connect("script-message-received::rulerInfo", 
+                                        lambda mgr, res: self.on_ruler_info(win, mgr, res))
             
             # Table-related message handlers
             user_content_manager.register_script_message_handler("tableClicked")
@@ -3464,6 +3600,27 @@ popover.menu {
         win.statusbar.set_halign(Gtk.Align.START)
         win.statusbar.set_hexpand(True)
         statusbar_box.append(win.statusbar)
+        
+        # Current page and page layout toggle
+        in_page_view = win.view_mode == page_layout.PAGE_VIEW
+        win.page_label = Gtk.Label(label="Page 1 of 1")
+        win.page_label.set_margin_end(6)
+        win.page_label.set_visible(in_page_view)
+        statusbar_box.append(win.page_label)
+        
+        win.page_view_button = Gtk.ToggleButton(icon_name="view-paged-symbolic")
+        win.page_view_button.set_tooltip_text("Page Layout (off: rich text without pages)")
+        win.page_view_button.add_css_class("flat")
+        win.page_view_button.set_active(in_page_view)
+        win.page_view_button.connect("clicked", lambda btn: self.set_view_mode(
+            win, page_layout.PAGE_VIEW if btn.get_active() else page_layout.RICH_TEXT_VIEW))
+        statusbar_box.append(win.page_view_button)
+        
+        win.fit_width_button = Gtk.ToggleButton(icon_name="zoom-fit-width-symbolic")
+        win.fit_width_button.set_tooltip_text("Fit to Window Width")
+        win.fit_width_button.add_css_class("flat")
+        win.fit_width_button.set_action_name("win.fit-width")
+        statusbar_box.append(win.fit_width_button)
         
         # Add zoom toggle button at the right side of the statusbar
         win.zoom_toggle_button = Gtk.ToggleButton()
@@ -3570,7 +3727,7 @@ popover.menu {
         para_font_size_box.append(win.font_dropdown)
         para_font_size_box.append(win.font_size_dropdown)    
                     
-        win.toolbars_wrapbox.append(para_font_size_box)
+        toolbar_layout.add_toolbar_group(win, "style", para_font_size_box)
         
         # Add formatting controls
         self.add_formatting_controls(win)
@@ -3607,6 +3764,37 @@ popover.menu {
         toggle_statusbar_action = Gio.SimpleAction.new("toggle-statusbar", None)
         toggle_statusbar_action.connect("activate", lambda action, param: self.toggle_statusbar(win))
         win.add_action(toggle_statusbar_action)
+        
+        # Page layout / rich text switch
+        win.view_mode_action = Gio.SimpleAction.new_stateful(
+            "view-mode", GLib.VariantType.new("s"), GLib.Variant.new_string(win.view_mode))
+        win.view_mode_action.connect("activate", lambda action, param: self.set_view_mode(win, param.get_string()))
+        win.add_action(win.view_mode_action)
+        
+        # Ruler on/off
+        win.show_ruler_action = Gio.SimpleAction.new_stateful(
+            "show-ruler", None, GLib.Variant.new_boolean(self.show_ruler))
+        win.show_ruler_action.connect("change-state", lambda action, value: self.on_show_ruler_changed(win, action, value))
+        win.add_action(win.show_ruler_action)
+        
+        # Zoom to the width of the window
+        win.fit_width_action = Gio.SimpleAction.new_stateful(
+            "fit-width", None, GLib.Variant.new_boolean(self.fit_width))
+        win.fit_width_action.connect("change-state", lambda action, value: self.set_fit_width(win, value.get_boolean()))
+        win.fit_width_action.set_enabled(win.view_mode == page_layout.PAGE_VIEW)
+        win.add_action(win.fit_width_action)
+        
+        # Pages side by side in a maximized window
+        win.side_by_side_action = Gio.SimpleAction.new_stateful(
+            "side-by-side", None, GLib.Variant.new_boolean(self.side_by_side))
+        win.side_by_side_action.connect("change-state", lambda action, value: self.set_side_by_side(value.get_boolean()))
+        win.add_action(win.side_by_side_action)
+        
+        # Rarely used toolbar buttons
+        win.show_all_buttons_action = Gio.SimpleAction.new_stateful(
+            "show-all-buttons", None, GLib.Variant.new_boolean(self.show_all_buttons))
+        win.show_all_buttons_action.connect("change-state", lambda action, value: self.set_show_all_buttons(value.get_boolean()))
+        win.add_action(win.show_all_buttons_action)
         
         # Set up spacing and formatting actions
         self.setup_spacing_actions(win)
@@ -3782,7 +3970,7 @@ popover.menu {
         win.strikeout_handler_id = win.strikeout_button.connect("toggled", lambda btn: self.on_strikeout_toggled(win, btn))
         bius_group.append(win.strikeout_button)        
 
-        win.toolbars_wrapbox.append(bius_group)
+        toolbar_layout.add_toolbar_group(win, "basic", bius_group)
 
     def add_subscript_superscript_controls(self, win):
         """Add subscript and superscript controls"""
@@ -3809,7 +3997,7 @@ popover.menu {
                 lambda btn: self.on_superscript_toggled(win, btn))
             subscript_group.append(win.superscript_button)
 
-        win.toolbars_wrapbox.append(subscript_group) 
+        toolbar_layout.add_toolbar_group(win, "script", subscript_group) 
 
     def add_list_and_indent_controls(self, win):
         """Add indent and outdent controls"""
@@ -3851,7 +4039,7 @@ popover.menu {
         outdent_button.set_size_request(40, 36)
         outdent_button.connect("clicked", lambda btn: self.on_outdent_clicked(win, btn))
         list_and_indent_group.append(outdent_button)
-        win.toolbars_wrapbox.append(list_and_indent_group)
+        toolbar_layout.add_toolbar_group(win, "list", list_and_indent_group)
 
 
 
@@ -3873,7 +4061,7 @@ popover.menu {
         win.drop_cap_button.connect("clicked", lambda btn: self.on_drop_cap_clicked(win, btn))
         dropcap_formatting_marks_group.append(win.drop_cap_button)
         
-        win.toolbars_wrapbox.append(dropcap_formatting_marks_group)
+        toolbar_layout.add_toolbar_group(win, "marks", dropcap_formatting_marks_group)
 
     def add_spacing_controls(self, win):
         """Add line spacing and paragraph spacing controls"""
@@ -3921,7 +4109,7 @@ popover.menu {
         spacing_group.append(para_spacing_button)
 
         # Add spacing group to toolbar
-        win.toolbars_wrapbox.append(spacing_group)
+        toolbar_layout.add_toolbar_group(win, "spacing", spacing_group)
 
     def add_column_case_controls(self, win):
         """Add column layout and text case controls"""
@@ -3967,7 +4155,7 @@ popover.menu {
         column_case_group.append(case_menu_button)        
         
         # Add spacing group to toolbar
-        win.toolbars_wrapbox.append(column_case_group)
+        toolbar_layout.add_toolbar_group(win, "columns", column_case_group)
 
     def add_color_controls(self, win):
         """Add text color and background color controls"""
@@ -4169,7 +4357,7 @@ popover.menu {
         win.bg_color_button.connect("clicked", lambda btn: self.on_bg_color_button_clicked(win))
         color_bg_group.append(win.bg_color_button)
         
-        win.toolbars_wrapbox.append(color_bg_group)      
+        toolbar_layout.add_toolbar_group(win, "color", color_bg_group)      
         
         
         
@@ -4618,7 +4806,7 @@ popover.menu {
             'justify': align_justify_button
         }
 
-        win.toolbars_wrapbox.append(alignment_group)
+        toolbar_layout.add_toolbar_group(win, "alignment", alignment_group)
 
     def add_wordart_clear_controls(self, win):
         """Add Word Art and clear formatting controls"""
@@ -4642,7 +4830,7 @@ popover.menu {
         clear_formatting_button.connect("clicked", lambda btn: self.on_clear_formatting_clicked(win, btn))
         clear_group.append(clear_formatting_button)
 
-        win.toolbars_wrapbox.append(clear_group)
+        toolbar_layout.add_toolbar_group(win, "wordart", clear_group)
 
     def add_insert_controls(self, win):
         """Add insertion controls (table, text box, image, etc.)"""
@@ -4681,15 +4869,22 @@ popover.menu {
         insert_date_time_button.set_tooltip_text("Insert Date/Time")
         insert_date_time_button.connect("clicked", lambda btn: self.on_insert_datetime_clicked(win, btn))
      
+        # Insert page break button
+        page_break_button = Gtk.Button(icon_name="insert-page-break-symbolic")
+        page_break_button.set_size_request(40, 36)
+        page_break_button.set_tooltip_text("Insert Page Break (Ctrl+Enter)")
+        page_break_button.connect("clicked", lambda btn: self.on_insert_page_break(win))
+     
         # Add buttons to insert group
         insert_group.append(table_button)
         insert_group.append(text_box_button)
         insert_group.append(image_button)
         insert_group.append(link_button)
         insert_group.append(insert_date_time_button)
+        insert_group.append(page_break_button)
         
         # Add insert group to toolbar
-        win.toolbars_wrapbox.append(insert_group)
+        toolbar_layout.add_toolbar_group(win, "insert", insert_group)
 
     def add_rtl_controls(self, win):
         """Add RTL text direction controls"""
@@ -4707,7 +4902,7 @@ popover.menu {
         direction_group.append(win.rtl_button)
 
         # Add the direction group to the toolbar
-        win.toolbars_wrapbox.append(direction_group)
+        toolbar_layout.add_toolbar_group(win, "direction", direction_group)
 
         
         
@@ -7028,17 +7223,17 @@ popover.menu {
     def create_file_toolbar(self, win):
         """Create the file toolbar with buttons mirroring the headerbar operations"""
         # Create a box for the file toolbar
-        file_toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
-        #file_toolbar.add_css_class("toolbar-container")
-        file_toolbar.set_margin_start(2)
-        file_toolbar.set_margin_end(0)
+        file_toolbar = Adw.WrapBox()
+        file_toolbar.set_child_spacing(4)
+        file_toolbar.set_line_spacing(4)
+        file_toolbar.set_margin_start(4)
+        file_toolbar.set_margin_end(2)
         file_toolbar.set_margin_top(4)
         file_toolbar.set_margin_bottom(2)
         
         # --- File Operations Group ---
         file_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         file_group.add_css_class("linked")
-        file_group.add_css_class("toolbar-group")
         
         # New button
         new_button = Gtk.Button(icon_name="document-new-symbolic")
@@ -7071,12 +7266,11 @@ popover.menu {
         file_group.append(save_as_button)
         
         # Add the file group to the toolbar
-        file_toolbar.append(file_group)
+        toolbar_layout.add_toolbar_group(win, "file", file_group)
         
         # --- Edit Operations Group ---
         edit_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         edit_group.add_css_class("linked")
-        edit_group.add_css_class("toolbar-group")
         
         # Select All button
         select_all_button = Gtk.Button(icon_name="edit-select-all-symbolic")
@@ -7109,12 +7303,11 @@ popover.menu {
         edit_group.append(paste_button)
         
         # Add the edit group to the toolbar
-        file_toolbar.append(edit_group)
+        toolbar_layout.add_toolbar_group(win, "edit", edit_group)
         
         # --- Undo/Redo Group ---
         undo_redo_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         undo_redo_group.add_css_class("linked")
-        undo_redo_group.add_css_class("toolbar-group")
         
         # Undo button
         undo_button = Gtk.Button(icon_name="edit-undo-symbolic")
@@ -7137,12 +7330,11 @@ popover.menu {
         undo_redo_group.append(redo_button)
         
         # Add the undo/redo group to the toolbar
-        file_toolbar.append(undo_redo_group)
+        toolbar_layout.add_toolbar_group(win, "undo", undo_redo_group)
         
         # --- Print/Find Group ---
         print_find_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         print_find_group.add_css_class("linked")
-        print_find_group.add_css_class("toolbar-group")
 
         # Page Setup button - NEW!
         page_setup_button = Gtk.Button(icon_name="document-page-setup-symbolic")
@@ -7171,12 +7363,11 @@ popover.menu {
         print_find_group.append(find_button)
         
         # Add the print/find group to the toolbar
-        file_toolbar.append(print_find_group)
+        toolbar_layout.add_toolbar_group(win, "print", print_find_group)
             
         # --- HTML Group ---
         html_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         html_group.add_css_class("linked")
-        html_group.add_css_class("toolbar-group")
         
         # Show HTML button
         show_html_button = Gtk.Button(icon_name="edit-symbolic")
@@ -7188,8 +7379,9 @@ popover.menu {
         html_group.append(show_html_button)
         
         # Add the HTML group to the toolbar
-        file_toolbar.append(html_group)
+        toolbar_layout.add_toolbar_group(win, "html", html_group)
         
+        win.rare_buttons = [save_as_button, select_all_button]
         return file_toolbar
 
 
@@ -7366,10 +7558,6 @@ popover.menu {
 
     def on_page_setup_clicked(self, win, btn):
         """Handle page setup button click"""
-        # Use specific window's page setup if it exists, otherwise use app defaults
-        if not hasattr(win, 'page_setup'):
-            win.page_setup = self.default_page_setup.copy()
-        
         self.show_general_page_setup_dialog(win)
 
 
@@ -7396,20 +7584,10 @@ popover.menu {
         paper_size_label.set_halign(Gtk.Align.START)
         paper_size_label.set_hexpand(True)
         paper_sizes = Gtk.StringList()
-        for size in ("A4", "US Letter", "Legal", "A3", "A5"):
+        size_names, sizes, selected_size_index = page_layout.paper_size_choices(win.page_setup)
+        for size in size_names:
             paper_sizes.append(size)
         paper_size_dropdown = Gtk.DropDown.new(paper_sizes, None)
-        
-        # Try to use existing page setup if available
-        selected_size_index = 0  # Default to A4
-        if hasattr(win, 'page_setup') and win.page_setup:
-            paper_size = win.page_setup.get_paper_size()
-            paper_name = paper_size.get_name()
-            for i, size in enumerate(["A4", "US LETTER", "LEGAL", "A3", "A5"]):
-                if paper_name.upper() == size:
-                    selected_size_index = i
-                    break
-        
         paper_size_dropdown.set_selected(selected_size_index)
         paper_size_box.append(paper_size_label)
         paper_size_box.append(paper_size_dropdown)
@@ -7562,6 +7740,13 @@ popover.menu {
         
         content_box.append(margins_grid)
 
+        margins_error = Gtk.Label(label="The margins leave no room for text on this paper size.")
+        margins_error.add_css_class("error")
+        margins_error.set_wrap(True)
+        margins_error.set_halign(Gtk.Align.START)
+        margins_error.set_visible(False)
+        content_box.append(margins_error)
+
         # Buttons
         button_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         button_box.set_halign(Gtk.Align.END)
@@ -7573,9 +7758,7 @@ popover.menu {
 
         def on_apply(btn):
             # Get paper size
-            idx = paper_size_dropdown.get_selected()
-            name = paper_sizes.get_string(idx)
-            paper_name = getattr(Gtk, f"PAPER_NAME_{name.upper().replace(' ', '_')}", Gtk.PAPER_NAME_A4)
+            paper_size = sizes[paper_size_dropdown.get_selected()]
             
             # Get orientation
             orient = Gtk.PageOrientation.LANDSCAPE if landscape_radio.get_active() else Gtk.PageOrientation.PORTRAIT
@@ -7588,16 +7771,16 @@ popover.menu {
             left_margin = to_points(left_spin.get_value(), unit)
             
             # Create page setup
-            page_setup = Gtk.PageSetup.new()
-            page_setup.set_paper_size(Gtk.PaperSize.new(paper_name))
-            page_setup.set_orientation(orient)
-            page_setup.set_top_margin(top_margin, Gtk.Unit.POINTS)
-            page_setup.set_right_margin(right_margin, Gtk.Unit.POINTS)
-            page_setup.set_bottom_margin(bottom_margin, Gtk.Unit.POINTS)
-            page_setup.set_left_margin(left_margin, Gtk.Unit.POINTS)
+            page_setup = page_layout.make_page_setup(
+                paper_size, orient, top_margin, right_margin, bottom_margin, left_margin)
+            if not page_layout.margins_fit(page_setup):
+                margins_error.set_visible(True)
+                return
             
-            # Store the page setup in the window for future use
-            win.page_setup = page_setup
+            # Apply it to the document
+            self.set_window_page_setup(win, page_setup)
+            win.modified = True  # it is saved with the document
+            self.update_window_title(win)
             dialog.close()
             win.statusbar.set_text("Page setup saved")
             win.webview.grab_focus()

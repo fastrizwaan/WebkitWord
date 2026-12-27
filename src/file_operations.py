@@ -8,6 +8,7 @@ import time
 import shutil
 from datetime import datetime
 from gi.repository import Gtk, GLib, Gio, WebKit, Pango, Adw, GObject
+import page_layout
 
 # Check if markdown package is available
 MARKDOWN_AVAILABLE = False
@@ -706,14 +707,25 @@ def _get_file_path_from_dialog(self, dialog_data):
 def save_as_mhtml(self, win, file):
     """Save document as MHTML using WebKit's save method"""
     try:
-        # Get the file URI
-        file_uri = file.get_uri()
-        
         # Check which WebKit version and methods are available
         if hasattr(win.webview, 'save_to_file'):
-            # WebKit 6.0+ method
-            win.webview.save_to_file(file, WebKit.SaveMode.MHTML, None, 
-                                  lambda webview, result: self.save_webkit_callback(win, file, result))
+            # WebKit saves the page as it is on screen, so leave the page view while
+            # it does: other browsers cannot show it
+            def save_plain_page(webview, result, data):
+                def saved(webview, result):
+                    self.execute_js(win, "endPlainExport();")
+                    self.save_webkit_callback(win, file, result)
+                
+                try:
+                    webview.evaluate_javascript_finish(result)
+                    webview.save_to_file(file, WebKit.SaveMode.MHTML, None, saved)
+                except Exception as e:
+                    print(f"Error saving as MHTML: {e}")
+                    self.execute_js(win, "endPlainExport();")
+                    self.save_as_html(win, file)
+            
+            win.webview.evaluate_javascript("beginPlainExport();", -1, None, None, None,
+                                            save_plain_page, None)
         elif hasattr(win.webview, 'save'):
             # Older WebKit method
             win.webview.save(WebKit.SaveMode.MHTML, None,  # No cancellable
@@ -864,8 +876,8 @@ def save_text_callback(self, win, webview, result, file):
             text_content = js_result.get_js_value().to_string() if hasattr(js_result, 'get_js_value') else js_result.to_string()
             
             # Replace the file with the new content
-            file.replace_contents_async(
-                text_content.encode('utf-8'),
+            file.replace_contents_bytes_async(
+                GLib.Bytes.new(text_content.encode('utf-8')),
                 None,
                 False,
                 Gio.FileCreateFlags.REPLACE_DESTINATION,
@@ -910,8 +922,8 @@ def save_markdown_callback(self, win, webview, result, file):
             markdown_content = h2t.handle(html_content)
             
             # Replace the file with the new content
-            file.replace_contents_async(
-                markdown_content.encode('utf-8'),
+            file.replace_contents_bytes_async(
+                GLib.Bytes.new(markdown_content.encode('utf-8')),
                 None,
                 False,
                 Gio.FileCreateFlags.REPLACE_DESTINATION,
@@ -964,6 +976,63 @@ def save_completion_callback(self, win, file, result):
         print(f"Error completing save: {e}")
         win.statusbar.set_text(f"Error completing save: {e}")
 
+def build_html_document(win, editor_content):
+    """Wrap the editor content in an HTML document that carries its page setup"""
+    return f"""<!DOCTYPE html>
+<html>
+<head>
+    <title>HTML Document</title>
+    <meta charset="utf-8">
+    <style>{page_layout.page_setup_to_css(win.page_setup)}</style>
+</head>
+<body>
+{page_layout.portable_page_breaks(editor_content)}
+</body>
+</html>"""
+
+def has_save_target(self, win):
+    """True if the document can be saved again to its current file.
+
+    Not for PDF, which cannot be opened again, nor for a document converted by
+    LibreOffice, whose current file is a temporary one.
+    """
+    if not win.current_file or getattr(win, 'is_converted_file', False):
+        return False
+    return not win.current_file.get_basename().lower().endswith('.pdf')
+
+def save_html_content(self, win, editor_content, file, callback):
+    """Write the document in the format of the file's extension.
+
+    Used when closing, quitting and auto-saving. The callback gets (file, result)
+    for file.replace_contents_finish().
+    """
+    def write(text):
+        file.replace_contents_bytes_async(
+            GLib.Bytes.new(text.encode('utf-8')), None, False,
+            Gio.FileCreateFlags.REPLACE_DESTINATION, None, callback)
+
+    ext = os.path.splitext(file.get_basename())[1].lower()
+    document = build_html_document(win, editor_content)
+    if ext in ('.mht', '.mhtml'):
+        from email.mime.multipart import MIMEMultipart
+        from email.mime.text import MIMEText
+        message = MIMEMultipart('related', type='text/html')
+        message['Subject'] = 'Webkit Word document'
+        message.attach(MIMEText(document, 'html', 'utf-8'))
+        write(message.as_string())
+    elif ext in ('.md', '.markdown') and HTML2TEXT_AVAILABLE:
+        converter = html2text.HTML2Text()
+        converter.unicode_snob = True
+        converter.body_width = 0
+        write(converter.handle(editor_content))
+    elif ext == '.txt':
+        def got_text(webview, result, data):
+            write(webview.evaluate_javascript_finish(result).to_string())
+        win.webview.evaluate_javascript("document.getElementById('editor').innerText",
+                                        -1, None, None, None, got_text, None)
+    else:
+        write(document)
+
 # Legacy aliases for backward compatibility
 def _on_save_response(self, win, dialog, result):
     """Backward compatibility method"""
@@ -985,16 +1054,7 @@ def _on_get_html_content(self, win, webview, result, file):
                 editor_content = js_result.to_string()
             
             # Wrap the content in a proper HTML document
-            html_content = f"""<!DOCTYPE html>
-<html>
-<head>
-    <title>HTML Document</title>
-    <meta charset="utf-8">
-</head>
-<body>
-{editor_content}
-</body>
-</html>"""
+            html_content = build_html_document(win, editor_content)
 
             # Convert the string to bytes
             content_bytes = html_content.encode('utf-8')
@@ -1056,7 +1116,7 @@ def load_file(self, win, filepath):
         file_ext = os.path.splitext(filepath)[1].lower()
         
         # Function to continue loading after potential conversion
-        def continue_loading(html_content=None, converted_path=None, image_dir=None):
+        def continue_loading(html_content=None, converted_path=None, image_dir=None, page_setup=None):
             try:
                 # Close loading dialog if it was shown
                 if loading_dialog:
@@ -1111,6 +1171,7 @@ def load_file(self, win, filepath):
                             charset, html_content = body_match.groups()
                             content = html_content
                             
+                    page_setup = page_layout.page_setup_from_html(content, self.default_page_setup)
                     # Extract body content from the HTML
                     body_match = re.search(r'<body[^>]*>(.*?)</body>', content, re.DOTALL | re.IGNORECASE)
                     if body_match:
@@ -1118,6 +1179,7 @@ def load_file(self, win, filepath):
                         
                 elif file_ext in ['.html', '.htm']:
                     # Handle HTML content
+                    page_setup = page_layout.page_setup_from_html(content, self.default_page_setup)
                     body_match = re.search(r'<body[^>]*>(.*?)</body>', content, re.DOTALL | re.IGNORECASE)
                     if body_match:
                         content = body_match.group(1).strip()
@@ -1179,6 +1241,10 @@ def load_file(self, win, filepath):
                 # Escape for JavaScript
                 content = content.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n')
                 js_code = f'setContent("{content}");'
+                
+                # Use the page size and margins the document was made with
+                win.page_setup = page_setup or self.default_page_setup.copy()
+                js_code += page_layout.page_setup_js_call(win.page_setup)
                 
                 # Check WebView load status and execute JS accordingly
                 def execute_when_ready():
@@ -1242,6 +1308,10 @@ def load_file(self, win, filepath):
                             with open(converted_file, 'r', encoding='utf-8') as f:
                                 html_content = f.read()
                                 
+                            # Page size and margins of the original document
+                            page_setup = page_layout.page_setup_from_html(
+                                html_content, self.default_page_setup)
+
                             # Extract body content
                             body_match = re.search(r'<body[^>]*>(.*?)</body>', html_content, re.DOTALL | re.IGNORECASE)
                             if body_match:
@@ -1251,7 +1321,7 @@ def load_file(self, win, filepath):
                             win.is_converted_file = True
                                                         
                             # Schedule continuing in the main thread with the HTML content
-                            GLib.idle_add(lambda: continue_loading(html_content, converted_file, image_dir))
+                            GLib.idle_add(lambda: continue_loading(html_content, converted_file, image_dir, page_setup))
                         except Exception as e:
                             print(f"Error reading converted file: {e}")
                             GLib.idle_add(lambda: self.show_error_dialog(f"Error reading converted file: {e}"))
@@ -1499,10 +1569,13 @@ def show_page_setup_dialog(self, win, file):
     paper_size_label.set_halign(Gtk.Align.START)
     paper_size_label.set_hexpand(True)
     paper_sizes = Gtk.StringList()
-    for size in ("A4", "US Letter", "Legal", "A3", "A5"):
+    # Start from the document's own page setup
+    current = page_layout.page_metrics(win.page_setup)
+    size_names, sizes, selected_size_index = page_layout.paper_size_choices(win.page_setup)
+    for size in size_names:
         paper_sizes.append(size)
     paper_size_dropdown = Gtk.DropDown.new(paper_sizes, None)
-    paper_size_dropdown.set_selected(0)
+    paper_size_dropdown.set_selected(selected_size_index)
     paper_size_box.append(paper_size_label)
     paper_size_box.append(paper_size_dropdown)
     content_box.append(paper_size_box)
@@ -1513,9 +1586,11 @@ def show_page_setup_dialog(self, win, file):
     orientation_label.set_halign(Gtk.Align.START)
     orientation_label.set_hexpand(True)
     portrait_radio = Gtk.CheckButton(label="Portrait")
-    portrait_radio.set_active(True)
     landscape_radio = Gtk.CheckButton(label="Landscape")
     landscape_radio.set_group(portrait_radio)
+    is_landscape = win.page_setup.get_orientation() == Gtk.PageOrientation.LANDSCAPE
+    portrait_radio.set_active(not is_landscape)
+    landscape_radio.set_active(is_landscape)
     orientation_box.append(orientation_label)
     orientation_box.append(portrait_radio)
     orientation_box.append(landscape_radio)
@@ -1529,18 +1604,18 @@ def show_page_setup_dialog(self, win, file):
     content_box.append(margins_label)
 
     # Helper to create spin
-    def make_spin():
-        adj = Gtk.Adjustment.new(1.0, 0.0, 300.0, 1.0, 10.0, 0.0)
+    def make_spin(points):
+        adj = Gtk.Adjustment.new(1.0, 0.0, 5.0, 0.05, 0.25, 0.0)
         spin = Gtk.SpinButton()
         spin.set_adjustment(adj)
         spin.set_digits(2)
-        spin.set_value(1.0)
+        spin.set_value(points / 72.0)
         return spin, adj
 
-    top_spin, top_adj = make_spin()
-    right_spin, right_adj = make_spin()
-    bottom_spin, bottom_adj = make_spin()
-    left_spin, left_adj = make_spin()
+    top_spin, top_adj = make_spin(current["top"])
+    right_spin, right_adj = make_spin(current["right"])
+    bottom_spin, bottom_adj = make_spin(current["bottom"])
+    left_spin, left_adj = make_spin(current["left"])
 
     # Units dropdown
     units_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
@@ -1579,13 +1654,14 @@ def show_page_setup_dialog(self, win, file):
         for spin, adj in ((top_spin, top_adj), (right_spin, right_adj),
                           (bottom_spin, bottom_adj), (left_spin, left_adj)):
             pts = to_points(spin.get_value(), old)
-            spin.set_value(from_points(pts, new))
             low, high, step = bounds[new]
             adj.set_lower(low)
             adj.set_upper(high)
             adj.set_step_increment(step)
             digits = 0 if new == "pt" else (1 if new in ("mm", "cm") else 2)
             spin.set_digits(digits)
+            # After the limits, or the old ones would cut the value off
+            spin.set_value(from_points(pts, new))
         dropdown.current_unit = new
 
     units_dropdown.connect("notify::selected", on_unit_changed)
@@ -1601,6 +1677,13 @@ def show_page_setup_dialog(self, win, file):
         margins_grid.attach(spin, 1, idx, 1, 1)
     content_box.append(margins_grid)
 
+    margins_error = Gtk.Label(label="The margins leave no room for text on this paper size.")
+    margins_error.add_css_class("error")
+    margins_error.set_wrap(True)
+    margins_error.set_halign(Gtk.Align.START)
+    margins_error.set_visible(False)
+    content_box.append(margins_error)
+
     # Buttons
     button_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     button_box.set_halign(Gtk.Align.END)
@@ -1611,14 +1694,18 @@ def show_page_setup_dialog(self, win, file):
     save.add_css_class("suggested-action")
 
     def on_save(btn):
-        idx = paper_size_dropdown.get_selected()
-        name = paper_sizes.get_string(idx)
-        paper = getattr(Gtk, f"PAPER_NAME_{name.upper().replace(' ', '_')}", Gtk.PAPER_NAME_A4)
+        paper = sizes[paper_size_dropdown.get_selected()]
         orient = Gtk.PageOrientation.LANDSCAPE if landscape_radio.get_active() else Gtk.PageOrientation.PORTRAIT
         unit = units_dropdown.current_unit
         margins = [to_points(sp.get_value(), unit) for sp in (top_spin, right_spin, bottom_spin, left_spin)]
+        page_setup = page_layout.make_page_setup(paper, orient, *margins)
+        if not page_layout.margins_fit(page_setup):
+            margins_error.set_visible(True)
+            return
         dialog.close()
-        self._generate_pdf_with_settings(win, file, paper, orient, *margins)
+        # The PDF has the same pages as the document on screen
+        self.set_window_page_setup(win, page_setup)
+        self._generate_pdf_with_settings(win, file)
 
     save.connect("clicked", on_save)
     button_box.append(cancel)
@@ -1627,70 +1714,6 @@ def show_page_setup_dialog(self, win, file):
 
     dialog.set_child(content_box)
     dialog.present(win)                 
-
-def _generate_pdf_with_sexttings(self, win, file, paper_size_name, orientation, 
-                               top_margin, right_margin, bottom_margin, left_margin):
-    """Generate PDF with specified page settings"""
-    # Show a loading dialog since PDF conversion can take time
-    loading_dialog = self.show_loading_dialog(win, "Saving document as PDF...")
-    
-    # Get the file path for the PDF output
-    output_path = file.get_path()
-    
-    try:
-        # Create print settings for PDF output
-        print_settings = Gtk.PrintSettings.new()
-        
-        # Configure settings - using WebKit 6.0 style 
-        print_settings.set(Gtk.PRINT_SETTINGS_OUTPUT_FILE_FORMAT, "pdf")
-        print_settings.set(Gtk.PRINT_SETTINGS_OUTPUT_URI, f"file://{output_path}")
-        print_settings.set(Gtk.PRINT_SETTINGS_PRINTER, "Print to File")
-        
-        # Create page setup with specified settings
-        page_setup = Gtk.PageSetup.new()
-        
-        # Set paper size
-        paper_size = Gtk.PaperSize.new(paper_size_name)
-        page_setup.set_paper_size(paper_size)
-        
-        # Set orientation
-        page_setup.set_orientation(orientation)
-        
-        # Set margins
-        page_setup.set_top_margin(top_margin, Gtk.Unit.POINTS)
-        page_setup.set_right_margin(right_margin, Gtk.Unit.POINTS)
-        page_setup.set_bottom_margin(bottom_margin, Gtk.Unit.POINTS)
-        page_setup.set_left_margin(left_margin, Gtk.Unit.POINTS)
-        
-        # In WebKit 6.0, we can use the PrintOperation more directly
-        print_operation = WebKit.PrintOperation.new(win.webview)
-        print_operation.set_print_settings(print_settings)
-        print_operation.set_page_setup(page_setup)
-        
-        # For headless printing (no dialog), we use the print method directly
-        result = print_operation.print_()
-        
-        # Success handling doesn't need a callback with this approach
-        if loading_dialog:
-            loading_dialog.close()
-            
-        # Update file info - the PDF is now saved
-        win.current_file = file
-        win.modified = False
-        self.update_window_title(win)
-        win.statusbar.set_text(f"PDF saved to: {output_path}")
-        
-        return True
-        
-    except Exception as e:
-        # Handle any errors
-        if loading_dialog:
-            loading_dialog.close()
-        
-        print(f"Error saving PDF: {e}")
-        win.statusbar.set_text(f"Error saving PDF: {e}")
-        self.show_error_dialog(f"Failed to save PDF: {e}")
-        return False
 
 def _on_pdf_print_finished(self, win, file, loading_dialog):
     """Handle successful PDF print operation"""
@@ -1720,7 +1743,7 @@ def _on_pdf_print_failed(self, win, error, loading_dialog):
         error_message = error.message if hasattr(error, 'message') else str(error)
         print(f"PDF print failed: {error_message}")
         win.statusbar.set_text(f"Error saving PDF: {error_message}")
-        self.show_error_dialog(f"Failed to save PDF: {error_message}")
+        self.show_error_dialog(win, f"Failed to save PDF: {error_message}")
         
     except Exception as e:
         print(f"Error handling PDF print failure: {e}")
@@ -2035,30 +2058,48 @@ def _handle_system_save_dialog_response(self, dialog, result, win):
         if not error.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED):
             self.show_error_dialog(win, "Error saving file", str(error))    
 ##############################
-def _generate_pdf_with_settings(self, win, file, paper_size_name, orientation, 
-                               top_margin, right_margin, bottom_margin, left_margin):
-    """Generate PDF using LibreOffice conversion"""
-    if not LIBREOFFICE_AVAILABLE:
-        win.statusbar.set_text("LibreOffice not available for PDF export")
-        return False
-
+def _generate_pdf_with_settings(self, win, file):
+    """Write the document to a PDF with the window's page setup"""
     loading_dialog = self.show_loading_dialog(win, "Saving document as PDF...")
 
-    try:
-        # Get HTML content from editor
-        win.webview.evaluate_javascript(
-            "document.getElementById('editor').innerHTML",
-            -1, None, None, None,
-            lambda webview, result: self._on_get_html_for_pdf(win, webview, result, file, loading_dialog),
-            None
-        )
-        return True
-    except Exception as e:
-        if loading_dialog:
-            loading_dialog.close()
-        win.statusbar.set_text(f"Error preparing PDF: {e}")
-        return False
-        
+    # Printing with WebKit gives the same page breaks as the page layout view
+    settings = Gtk.PrintSettings.new()
+    settings.set(Gtk.PRINT_SETTINGS_PRINTER, GLib.dgettext("gtk40", "Print to File"))
+    settings.set(Gtk.PRINT_SETTINGS_OUTPUT_FILE_FORMAT, "pdf")
+    settings.set(Gtk.PRINT_SETTINGS_OUTPUT_URI, file.get_uri())
+
+    operation = WebKit.PrintOperation.new(win.webview)
+    operation.set_print_settings(settings)
+    operation.set_page_setup(win.page_setup)
+    failed = []
+
+    def on_failed(op, error):
+        failed.append(error)
+        if LIBREOFFICE_AVAILABLE:
+            print(f"WebKit could not write the PDF, trying LibreOffice: {error}")
+            self._generate_pdf_with_libreoffice(win, file, loading_dialog)
+        else:
+            self._on_pdf_print_failed(win, error, loading_dialog)
+
+    def on_finished(op):
+        win.pdf_operation = None
+        if not failed:
+            self._on_pdf_print_finished(win, file, loading_dialog)
+
+    operation.connect("failed", on_failed)
+    operation.connect("finished", on_finished)
+    win.pdf_operation = operation  # keep it alive until it has finished
+    operation.print_()
+
+def _generate_pdf_with_libreoffice(self, win, file, loading_dialog):
+    """Generate PDF using LibreOffice conversion"""
+    win.webview.evaluate_javascript(
+        "document.getElementById('editor').innerHTML",
+        -1, None, None, None,
+        lambda webview, result, data: self._on_get_html_for_pdf(win, webview, result, file, loading_dialog),
+        None
+    )
+
 def _on_get_html_for_pdf(self, win, webview, result, file, loading_dialog):
     try:
         js_result = webview.evaluate_javascript_finish(result)
@@ -2066,7 +2107,7 @@ def _on_get_html_for_pdf(self, win, webview, result, file, loading_dialog):
             editor_content = js_result.get_js_value().to_string() if hasattr(js_result, 'get_js_value') else js_result.to_string()
             
             html_content = f"""<!DOCTYPE html>
-<html><head><meta charset="utf-8"></head><body>{editor_content}</body></html>"""
+<html><head><meta charset="utf-8"><style>{page_layout.page_setup_to_css(win.page_setup)}</style></head><body>{page_layout.portable_page_breaks(editor_content)}</body></html>"""
 
             with tempfile.NamedTemporaryFile(suffix='.html', delete=False) as temp_html:
                 temp_html.write(html_content.encode('utf-8'))

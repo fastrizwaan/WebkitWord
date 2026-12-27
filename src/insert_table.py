@@ -949,8 +949,11 @@ def table_floating_js(self):
         const editorScrollTop = document.getElementById('editor').scrollTop;
         
         // Position in the middle of the visible editor area
-        const topPos = (editorRect.height / 2) - (tableRect.height / 2) + editorScrollTop;
-        const leftPos = (editorRect.width / 2) - (tableRect.width / 2);
+        // (in page view the editor spans all pages, so use the middle of the window)
+        const pagePos = pageLayout.on ? floatingPosition(tableRect.width, tableRect.height) : null;
+        const topPos = pagePos ? pagePos.top
+            : (editorRect.height / 2) - (tableRect.height / 2) + editorScrollTop;
+        const leftPos = pagePos ? pagePos.left : (editorRect.width / 2) - (tableRect.width / 2);
         
         tableElement.style.top = `${Math.max(topPos, editorScrollTop)}px`;
         tableElement.style.left = `${Math.max(leftPos, 0)}px`;

@@ -4,6 +4,7 @@ import gi
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
 from gi.repository import Gtk, Adw, Gdk, GLib, Gio, Pango, PangoCairo
+import page_layout
     
 
 def on_webview_key_pressed(self, controller, keyval, keycode, state):
@@ -43,6 +44,12 @@ def on_webview_key_pressed(self, controller, keyval, keycode, state):
         if keyval >= Gdk.KEY_0 and keyval <= Gdk.KEY_6:
             style_num = keyval - Gdk.KEY_0
             self.on_paragraph_style_shortcut(win, style_num)
+            return True
+        elif keyval == Gdk.KEY_p:  # Ctrl+Alt+P: page layout
+            self.set_view_mode(win, "page")
+            return True
+        elif keyval == Gdk.KEY_n:  # Ctrl+Alt+N: rich text without pages
+            self.set_view_mode(win, "richtext")
             return True
 
     if ctrl and not alt:
@@ -100,6 +107,10 @@ def on_webview_key_pressed(self, controller, keyval, keycode, state):
             return True
         elif keyval == Gdk.KEY_h and not shift:
             self.on_replace_shortcut(win)
+            return True
+
+        elif keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and not shift:
+            self.on_insert_page_break(win)
             return True
 
         elif keyval == Gdk.KEY_a:
@@ -298,6 +309,7 @@ def on_zoom_out_shortcut(self, win, *args):
 def on_zoom_reset_shortcut(self, win, *args):
     """Handle Ctrl+0 for reset zoom to 100%"""
     win.zoom_scale.set_value(100)
+    self.apply_zoom(win, 100)   # also if the page was fitted to the window at 100%
     win.statusbar.set_text("Zoom: 100%")
     return True
 
@@ -362,9 +374,8 @@ def apply_zoom(self, win, zoom_level):
     # Apply zoom using JavaScript
     js_code = f"""
     (function() {{
-        // Apply zoom to body and editor
-        document.body.style.zoom = "{scale_factor}";
-        document.getElementById('editor').style.zoom = "{scale_factor}";
+        // Zoom the sheet in page view, body and editor otherwise
+        setEditorZoom({scale_factor});
         
         // Store current zoom level for persistence
         window.currentZoomLevel = {zoom_level};
@@ -376,6 +387,7 @@ def apply_zoom(self, win, zoom_level):
     """
     
     self.execute_js(win, js_code)
+    page_layout.end_fit_width(self, win)
     
     # Also update the zoom button label in statusbar if it exists
     if hasattr(win, 'zoom_label'):

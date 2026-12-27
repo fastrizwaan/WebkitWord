@@ -1204,7 +1204,7 @@ def on_font_size_changed(self, win, dropdown):
                 // Process in reverse to handle nested elements
                 for (let i = elements.length - 1; i >= 0; i--) {{
                     const el = elements[i];
-                    if (el.textContent.trim() === '') {{
+                    if (el.textContent.trim() === '' && !el.textContent.includes('\\t')) {{
                         el.parentNode.removeChild(el);
                     }}
                 }}
@@ -1276,7 +1276,7 @@ def cleanup_editor_tags(self, win):
             // Process in reverse to handle nested elements
             for (let i = elements.length - 1; i >= 0; i--) {
                 const el = elements[i];
-                if (el.textContent.trim() === '') {
+                if (el.textContent.trim() === '' && !el.textContent.includes('\\t')) {
                     el.parentNode.removeChild(el);
                 }
             }
@@ -2120,6 +2120,7 @@ def on_show_formatting_marks_toggled(self, win, button):
             #editor p:not(:empty)::after, 
             #editor div:not(:empty)::after {{
                 content: "¶";
+                position: absolute;     /* takes no room, lines break as without marks */
                 color: #999;
                 margin-left: 2px;
                 font-size: 0.8em;
@@ -2131,8 +2132,7 @@ def on_show_formatting_marks_toggled(self, win, button):
                 content: "→";
                 color: #999;
                 opacity: 0.8;
-                display: inline-block;
-                width: 1em;
+                position: absolute;     /* takes no room, tab stops stay in place */
             }}
             
             /* Space marks - using middle dot character */
@@ -2232,7 +2232,7 @@ def on_show_formatting_marks_toggled(self, win, button):
                                     // Create a tab marker
                                     const tabSpan = document.createElement('span');
                                     tabSpan.classList.add('tab-mark');
-                                    tabSpan.innerHTML = ' ';  // Using a space for tab content
+                                    tabSpan.textContent = '\\t';  // Still a tab, so text stays aligned
                                     fragment.appendChild(tabSpan);
                                 }} 
                                 else {{

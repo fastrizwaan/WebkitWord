@@ -7,6 +7,12 @@ Webkit based word processor
 WebkitWord is a feature-rich text editor built with GTK4/Libadwaita that provides a modern word processing experience. Using the WebKit rendering engine, it offers powerful text editing capabilities in a clean, intuitive interface. Developed by Mohammed Asif Ali Rizvan, this open-source application was recently released on May 5, 2025 (version 0.1).
 
 ## Key Features
+- Page layout view: text flows from page to page while you type, with paper size, orientation, margins and page breaks (Ctrl+Enter); printing and PDF use the same pages
+- Ruler: drag the page margins, click to set left, center and right tab stops, right-click for more; stops are kept per paragraph
+- Maximized windows show pages side by side; the mouse wheel moves on to the next pages. Fit to Window Width keeps pages as wide as the window
+- Two toolbar layouts, chosen in Preferences: frequently used buttons (Show All Toolbar Buttons in the menu reveals the rest) or classic
+- Optional automatic capitals at the start of sentences
+- Rich text view: one continuous typing area without pages (Ctrl+Alt+N; Ctrl+Alt+P returns to page layout)
 - Advanced text formatting with support for various fonts, sizes, and styles
 - Paragraph formatting with alignment, indentation, and spacing controls
 - Lists (bulleted and numbered) with proper formatting
